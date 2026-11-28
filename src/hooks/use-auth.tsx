@@ -15,6 +15,8 @@ import type { SemesterDetails } from "@/types";
 
 export type SyncStatusType = "idle" | "syncing" | "synced" | "error";
 
+export const SYNC_UID_STORAGE_KEY = "guruSyncUid";
+
 interface AuthContextType {
   user: User | null;
   loading: boolean;
@@ -25,7 +27,11 @@ interface AuthContextType {
   signUpWithEmail: (email: string, password: string) => Promise<User>;
   loginWithGoogle: () => Promise<User>;
   logout: () => Promise<void>;
-  triggerCloudSync: (semesters: Record<string, SemesterDetails>, selectedKey: string | null) => Promise<void>;
+  triggerCloudSync: (
+    semesters: Record<string, SemesterDetails>,
+    selectedKey: string | null,
+    options?: { keepalive?: boolean }
+  ) => Promise<void>;
   pullAndMergeData: (localSemesters: Record<string, SemesterDetails>, localSelectedKey: string | null) => Promise<{
     mergedSemesters: Record<string, SemesterDetails>;
     mergedSelectedKey: string | null;
@@ -35,64 +41,116 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-// Helper to merge local storage data with Supabase cloud data safely
+function getSemesterStats(sem: SemesterDetails) {
+  const courses = Array.isArray(sem.courses) ? sem.courses : [];
+  const totalCourses = courses.length;
+  const gradedCourses = courses.filter((c) => c.gradePoint > 0).length;
+  const hasGrades = gradedCourses > 0 || (sem.sgpa !== null && sem.sgpa > 0);
+  const hasCourseList = !sem.isManual && totalCourses > 0;
+  return { totalCourses, gradedCourses, hasGrades, hasCourseList };
+}
+
+export function hasAnyGradedData(semesters: Record<string, SemesterDetails>): boolean {
+  return Object.values(semesters).some((sem) => getSemesterStats(sem).hasGrades);
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => deepEqual(item, b[idx]));
+  }
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj).filter((k) => aObj[k] !== undefined);
+  const bKeys = Object.keys(bObj).filter((k) => bObj[k] !== undefined);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((key) => Object.prototype.hasOwnProperty.call(bObj, key) && deepEqual(aObj[key], bObj[key]));
+}
+
+export function areSemestersEqual(
+  a: Record<string, SemesterDetails>,
+  b: Record<string, SemesterDetails>
+): boolean {
+  return deepEqual(a, b);
+}
+
+// Helper to merge local storage data with cloud data safely
 export function mergeSemesters(
   local: Record<string, SemesterDetails>,
   cloud: Record<string, SemesterDetails>
 ): Record<string, SemesterDetails> {
   const merged: Record<string, SemesterDetails> = { ...cloud };
-  
-  for (const key in local) {
-    if (!merged[key]) {
-      merged[key] = local[key];
-    } else {
-      const localSem = local[key];
-      const cloudSem = merged[key];
 
-      // Smart Resolution:
-      // 1. If one is manual entries and other has rich course lists, prefer the rich course list
-      if (localSem.isManual && !cloudSem.isManual) {
-        merged[key] = cloudSem;
-      } else if (!localSem.isManual && cloudSem.isManual) {
-        merged[key] = localSem;
-      } else {
-        // 2. Both are course-based or both are manual. Prefer the one with more courses or total credits
-        const localCoursesCount = localSem.courses?.length || 0;
-        const cloudCoursesCount = cloudSem.courses?.length || 0;
-        
-        if (localCoursesCount >= cloudCoursesCount) {
-          merged[key] = localSem;
-        } else {
-          merged[key] = cloudSem;
-        }
-      }
+  for (const key in local) {
+    if (!Object.prototype.hasOwnProperty.call(local, key)) continue;
+    const localSem = local[key];
+
+    if (!merged[key]) {
+      merged[key] = localSem;
+      continue;
+    }
+
+    const cloudSem = merged[key];
+    if (deepEqual(localSem, cloudSem)) {
+      merged[key] = cloudSem;
+      continue;
+    }
+
+    const localStats = getSemesterStats(localSem);
+    const cloudStats = getSemesterStats(cloudSem);
+
+    // 1. Prefer course-based data over manual entry when one has actual courses
+    if (!localStats.hasCourseList && cloudStats.hasCourseList) {
+      merged[key] = cloudSem;
+    } else if (localStats.hasCourseList && !cloudStats.hasCourseList) {
+      merged[key] = localSem;
+    } else if (cloudStats.hasGrades && !localStats.hasGrades) {
+      // 2. Never overwrite a graded cloud semester with an ungraded local default semester
+      merged[key] = cloudSem;
+    } else if (localStats.hasGrades && !cloudStats.hasGrades) {
+      merged[key] = localSem;
+    } else if (localStats.gradedCourses !== cloudStats.gradedCourses) {
+      // 3. Prefer whichever has more graded courses
+      merged[key] = localStats.gradedCourses > cloudStats.gradedCourses ? localSem : cloudSem;
+    } else if (localStats.totalCourses !== cloudStats.totalCourses) {
+      // 4. Prefer whichever has more courses
+      merged[key] = localStats.totalCourses > cloudStats.totalCourses ? localSem : cloudSem;
+    } else {
+      // 5. Same graded & total counts (e.g. local edit): keep local
+      merged[key] = localSem;
     }
   }
   return merged;
 }
 
 // BUG-2 fix: Helper to make authenticated API calls to /api/sync
-// instead of calling Supabase directly from the client.
+// instead of calling the database directly from the client.
 async function syncApiCall(
   method: 'GET' | 'POST',
   user: User,
-  body?: any
+  body?: any,
+  options?: { keepalive?: boolean }
 ): Promise<any> {
   const idToken = await user.getIdToken();
 
-  const options: RequestInit = {
+  const fetchOptions: RequestInit = {
     method,
     headers: {
       'Authorization': `Bearer ${idToken}`,
       'Content-Type': 'application/json',
     },
+    keepalive: options?.keepalive,
   };
 
   if (body && method === 'POST') {
-    options.body = JSON.stringify(body);
+    fetchOptions.body = JSON.stringify(body);
   }
 
-  const res = await fetch('/api/sync', options);
+  const res = await fetch('/api/sync', fetchOptions);
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
@@ -233,10 +291,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // BUG-2 fix: Save data via authenticated API route instead of direct Supabase client
+  // BUG-2 fix: Save data via authenticated API route instead of direct database client
   const triggerCloudSync = useCallback(async (
     semesters: Record<string, SemesterDetails>,
-    selectedKey: string | null
+    selectedKey: string | null,
+    options?: { keepalive?: boolean }
   ) => {
     const currentUser = userRef.current;
     if (!currentUser) return;
@@ -245,10 +304,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setSyncErrorMessage(null);
 
     try {
-      await syncApiCall('POST', currentUser, {
-        semesters_data: semesters,
-        selected_semester_key: selectedKey,
-      });
+      await syncApiCall(
+        'POST',
+        currentUser,
+        {
+          semesters_data: semesters,
+          selected_semester_key: selectedKey,
+        },
+        options
+      );
+
+      if (typeof window !== "undefined") {
+        localStorage.setItem(SYNC_UID_STORAGE_KEY, currentUser.uid);
+      }
 
       setSyncStatus("synced");
       setLastSyncedTime(new Date());
@@ -280,6 +348,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     setSyncStatus("syncing");
+    setSyncErrorMessage(null);
+
+    // Prevent another user's leftover browser data from merging into this account
+    const storedSyncUid =
+      typeof window !== "undefined" ? localStorage.getItem(SYNC_UID_STORAGE_KEY) : null;
+    const isDifferentUser = Boolean(storedSyncUid && storedSyncUid !== currentUser.uid);
+    const effectiveLocalSemesters = isDifferentUser ? {} : localSemesters;
+    const effectiveLocalSelectedKey = isDifferentUser ? null : localSelectedKey;
 
     try {
       const response = await syncApiCall('GET', currentUser);
@@ -288,33 +364,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!data) {
         // Cloud has no data yet.
         // BUG-7 fix: Only upload if local data is not empty.
-        const hasLocalData = Object.keys(localSemesters).length > 0;
+        const hasLocalData = Object.keys(effectiveLocalSemesters).length > 0;
         if (hasLocalData) {
           await syncApiCall('POST', currentUser, {
-            semesters_data: localSemesters,
-            selected_semester_key: localSelectedKey,
+            semesters_data: effectiveLocalSemesters,
+            selected_semester_key: effectiveLocalSelectedKey,
           });
+        }
+        if (typeof window !== "undefined") {
+          localStorage.setItem(SYNC_UID_STORAGE_KEY, currentUser.uid);
         }
         setSyncStatus("synced");
         setLastSyncedTime(new Date());
-        return { mergedSemesters: localSemesters, mergedSelectedKey: localSelectedKey, synced: true };
+        return {
+          mergedSemesters: effectiveLocalSemesters,
+          mergedSelectedKey: effectiveLocalSelectedKey,
+          synced: true,
+        };
       }
 
       // Cloud has data. Let's merge it!
       const cloudSemesters = (data.semesters_data as Record<string, SemesterDetails>) || {};
       const cloudSelectedKey = data.selected_semester_key || null;
 
-      const mergedSem = mergeSemesters(localSemesters, cloudSemesters);
-      // If we have a local selected key, use it. If not, use cloud selected key
-      const mergedKey = localSelectedKey || cloudSelectedKey;
+      const mergedSem = mergeSemesters(effectiveLocalSemesters, cloudSemesters);
+      // Only prefer local selected key over cloud if local has actual graded data;
+      // otherwise restore the user's saved cloud semester selection.
+      const mergedKey = hasAnyGradedData(effectiveLocalSemesters)
+        ? effectiveLocalSelectedKey || cloudSelectedKey
+        : cloudSelectedKey || effectiveLocalSelectedKey;
 
-      // If changes occurred, save the merged result back to cloud immediately
-      const hasChanges = JSON.stringify(mergedSem) !== JSON.stringify(cloudSemesters) || mergedKey !== cloudSelectedKey;
+      // Save the merged result back to cloud only if content actually changed
+      const hasChanges =
+        !areSemestersEqual(mergedSem, cloudSemesters) || mergedKey !== cloudSelectedKey;
       if (hasChanges) {
         await syncApiCall('POST', currentUser, {
           semesters_data: mergedSem,
           selected_semester_key: mergedKey,
         });
+      }
+
+      if (typeof window !== "undefined") {
+        localStorage.setItem(SYNC_UID_STORAGE_KEY, currentUser.uid);
       }
 
       setSyncStatus("synced");

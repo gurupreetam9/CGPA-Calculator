@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import type { Course, SemesterDetails } from "@/types";
 import { AppHeader } from "@/components/layout/header";
 import { SemesterSelector } from "@/components/semester-selector";
@@ -16,7 +16,12 @@ import { Separator } from "@/components/ui/separator";
 import { AlertCircle, BookOpenCheck, BookMarked, Info } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { toast } from "@/hooks/use-toast";
-import { useAuth } from "@/hooks/use-auth";
+import {
+  useAuth,
+  mergeSemesters,
+  areSemestersEqual,
+  SYNC_UID_STORAGE_KEY,
+} from "@/hooks/use-auth";
 
 const defaultCoursesBySemester: Record<string,Omit<Course, 'id' | 'gradePoint'>[]> = {
   Y1S1: [
@@ -108,12 +113,69 @@ export default function HomePage() {
 
   // BUG-9 fix: Use ref instead of state — prevUser is only used for logic, never rendered
   const prevUserRef = useRef<string | null>(null);
+  // Gate all cloud pushes until initial pull-and-merge succeeds for the active user
+  const [syncedUserId, setSyncedUserId] = useState<string | null>(null);
+  const syncedUserIdRef = useRef<string | null>(null);
+  const skipNextAutoSyncRef = useRef<boolean>(false);
   // Refs to access current state in callbacks/cleanup without stale closures
   const semestersDataRef = useRef(semestersData);
   const selectedSemesterKeyRef = useRef(selectedSemesterKey);
 
   useEffect(() => { semestersDataRef.current = semestersData; }, [semestersData]);
   useEffect(() => { selectedSemesterKeyRef.current = selectedSemesterKey; }, [selectedSemesterKey]);
+
+  const applyInitialMerge = useCallback(async (uid: string, isCancelled?: () => boolean) => {
+    const storedSyncUid = localStorage.getItem(SYNC_UID_STORAGE_KEY);
+    const isDifferentUser = Boolean(storedSyncUid && storedSyncUid !== uid);
+
+    if (isDifferentUser) {
+      // Clear previous user's local state immediately so it cannot leak into the new account
+      setSemestersData({});
+      setSelectedSemesterKey(null);
+      semestersDataRef.current = {};
+      selectedSemesterKeyRef.current = null;
+      localStorage.removeItem("guruSemesters");
+      localStorage.removeItem("guruSelectedSemester");
+    }
+
+    const localSnapshot = semestersDataRef.current;
+    const selectedSnapshot = selectedSemesterKeyRef.current;
+    const result = await pullAndMergeData(localSnapshot, selectedSnapshot);
+
+    if (isCancelled?.()) return;
+
+    if (result.synced) {
+      const hadMidFlightEdits =
+        !areSemestersEqual(semestersDataRef.current, localSnapshot) ||
+        selectedSemesterKeyRef.current !== selectedSnapshot;
+
+      const finalSemesters = hadMidFlightEdits
+        ? mergeSemesters(semestersDataRef.current, result.mergedSemesters)
+        : result.mergedSemesters;
+      const finalSelectedKey = hadMidFlightEdits
+        ? selectedSemesterKeyRef.current || result.mergedSelectedKey
+        : result.mergedSelectedKey;
+
+      // Skip redundant auto-sync when applying the already-synced merge result
+      skipNextAutoSyncRef.current = !hadMidFlightEdits;
+
+      setSemestersData(finalSemesters);
+      setSelectedSemesterKey(finalSelectedKey);
+      semestersDataRef.current = finalSemesters;
+      selectedSemesterKeyRef.current = finalSelectedKey;
+
+      localStorage.setItem("guruSemesters", JSON.stringify(finalSemesters));
+      if (finalSelectedKey) {
+        localStorage.setItem("guruSelectedSemester", JSON.stringify(finalSelectedKey));
+      } else {
+        localStorage.removeItem("guruSelectedSemester");
+      }
+      localStorage.setItem(SYNC_UID_STORAGE_KEY, uid);
+
+      syncedUserIdRef.current = uid;
+      setSyncedUserId(uid);
+    }
+  }, [pullAndMergeData]);
 
   // BUG-1 fix: One-time mount effect — reads localStorage exactly once
   useEffect(() => {
@@ -139,38 +201,40 @@ export default function HomePage() {
   // BUG-1 fix: Separate auth transition effect — merges cloud data on login
   // without re-reading localStorage (uses refs to access current React state)
   useEffect(() => {
-    if (authLoading) return;
+    if (isLoading || authLoading) return;
 
-    if (user && prevUserRef.current !== user.uid) {
-      const doMerge = async () => {
-        const result = await pullAndMergeData(
-          semestersDataRef.current,
-          selectedSemesterKeyRef.current
-        );
-        if (result.synced) {
-          setSemestersData(result.mergedSemesters);
-          setSelectedSemesterKey(result.mergedSelectedKey);
-          localStorage.setItem("guruSemesters", JSON.stringify(result.mergedSemesters));
-          if (result.mergedSelectedKey) {
-            localStorage.setItem("guruSelectedSemester", JSON.stringify(result.mergedSelectedKey));
-          } else {
-            localStorage.removeItem("guruSelectedSemester");
-          }
-        }
-        prevUserRef.current = user.uid;
-      };
-      doMerge();
-    } else if (!user) {
+    if (!user) {
       prevUserRef.current = null;
+      syncedUserIdRef.current = null;
+      setSyncedUserId(null);
+      return;
     }
-  }, [user, authLoading, pullAndMergeData]);
+
+    if (prevUserRef.current !== user.uid) {
+      prevUserRef.current = user.uid;
+      syncedUserIdRef.current = null;
+      setSyncedUserId(null);
+
+      let cancelled = false;
+      applyInitialMerge(user.uid, () => cancelled);
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [user, isLoading, authLoading, applyInitialMerge]);
 
   // BUG-3 fix: Sync immediately when tab becomes hidden to prevent
   // data loss if the 1.5s debounce timer hasn't fired yet
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && user) {
-        triggerCloudSync(semestersDataRef.current, selectedSemesterKeyRef.current);
+      if (
+        document.visibilityState === 'hidden' &&
+        user &&
+        syncedUserIdRef.current === user.uid
+      ) {
+        triggerCloudSync(semestersDataRef.current, selectedSemesterKeyRef.current, {
+          keepalive: true,
+        });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -180,27 +244,40 @@ export default function HomePage() {
   // Save data to localStorage immediately, and to cloud with a debounce delay
   useEffect(() => {
     if (!isLoading && !authLoading) {
-        try {
-            localStorage.setItem("guruSemesters", JSON.stringify(semestersData));
-            if (selectedSemesterKey) {
-                localStorage.setItem("guruSelectedSemester", JSON.stringify(selectedSemesterKey));
-            } else {
-                localStorage.removeItem("guruSelectedSemester");
-            }
-
-            // Sync to cloud if user is authenticated (debounced to 1.5 seconds)
-            if (user) {
-                const timer = setTimeout(() => {
-                    triggerCloudSync(semestersData, selectedSemesterKey);
-                }, 1500);
-                return () => clearTimeout(timer);
-            }
-        } catch (error) {
-            console.error("Failed to save data", error);
-            toast({ title: "Error", description: "Could not save data.", variant: "destructive"});
+      try {
+        localStorage.setItem("guruSemesters", JSON.stringify(semestersData));
+        if (selectedSemesterKey) {
+          localStorage.setItem("guruSelectedSemester", JSON.stringify(selectedSemesterKey));
+        } else {
+          localStorage.removeItem("guruSelectedSemester");
         }
+
+        // Only push to cloud after the initial pull-and-merge for this user has succeeded
+        if (user && syncedUserId === user.uid) {
+          if (skipNextAutoSyncRef.current) {
+            skipNextAutoSyncRef.current = false;
+            return;
+          }
+          const timer = setTimeout(() => {
+            triggerCloudSync(semestersData, selectedSemesterKey);
+          }, 1500);
+          return () => clearTimeout(timer);
+        }
+      } catch (error) {
+        console.error("Failed to save data", error);
+        toast({ title: "Error", description: "Could not save data.", variant: "destructive" });
+      }
     }
-  }, [semestersData, selectedSemesterKey, isLoading, authLoading, user, triggerCloudSync]);
+  }, [semestersData, selectedSemesterKey, isLoading, authLoading, user, syncedUserId, triggerCloudSync]);
+
+  const handleManualSync = useCallback(() => {
+    if (!user) return;
+    if (syncedUserIdRef.current !== user.uid) {
+      applyInitialMerge(user.uid);
+      return;
+    }
+    triggerCloudSync(semestersDataRef.current, selectedSemesterKeyRef.current);
+  }, [user, applyInitialMerge, triggerCloudSync]);
 
 
   const handleSelectSemester = (semesterKey: string, year: number, semesterInYear: number) => {
@@ -338,7 +415,7 @@ export default function HomePage() {
 
   return (
     <div className="flex flex-col min-h-screen bg-background">
-      <AppHeader />
+      <AppHeader onManualSync={handleManualSync} />
       <main className="flex-1 container mx-auto px-2 sm:px-4 py-8 space-y-6">
         <div className="border border-primary/20 bg-primary/5 text-foreground shadow-sm rounded-xl py-3 px-4 flex items-center gap-3">
           <Info className="h-5 w-5 text-primary shrink-0 animate-pulse" />

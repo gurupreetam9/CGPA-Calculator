@@ -16,10 +16,18 @@ import {
 import { Cloud, CloudLightning, RefreshCw, LogOut, RefreshCcw, User } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
-export function AppHeader() {
+interface AppHeaderProps {
+  onManualSync?: () => void;
+}
+
+export function AppHeader({ onManualSync }: AppHeaderProps) {
   const { user, logout, syncStatus, triggerCloudSync, lastSyncedTime } = useAuth();
 
   const handleManualSync = () => {
+    if (onManualSync) {
+      onManualSync();
+      return;
+    }
     try {
       const storedSemesters = localStorage.getItem("guruSemesters");
       const storedSelectedSemester = localStorage.getItem("guruSelectedSemester");

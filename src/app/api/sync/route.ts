@@ -1,19 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseToken } from '@/lib/token-verifier';
-import { createClient } from '@supabase/supabase-js';
+import { getUserResultsCollection } from '@/lib/mongodb';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const firebaseProjectId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID!;
-
-function getSupabaseAdmin() {
-  if (!supabaseServiceKey) {
-    throw new Error(
-      'SUPABASE_SERVICE_ROLE_KEY is not configured. Add it to .env.local.'
-    );
-  }
-  return createClient(supabaseUrl, supabaseServiceKey);
-}
 
 async function authenticateRequest(
   request: NextRequest
@@ -25,7 +14,7 @@ async function authenticateRequest(
   return verifyFirebaseToken(token, firebaseProjectId);
 }
 
-// GET: Fetch user's saved data from Supabase
+// GET: Fetch user's saved data from MongoDB
 export async function GET(request: NextRequest) {
   try {
     const decoded = await authenticateRequest(request);
@@ -33,19 +22,13 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin
-      .from('user_results')
-      .select('semesters_data, selected_semester_key')
-      .eq('firebase_uid', decoded.uid)
-      .maybeSingle();
+    const collection = await getUserResultsCollection();
+    const data = await collection.findOne(
+      { firebase_uid: decoded.uid },
+      { projection: { _id: 0, semesters_data: 1, selected_semester_key: 1 } }
+    );
 
-    if (error) {
-      console.error('Supabase GET error:', error);
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    return NextResponse.json({ data });
+    return NextResponse.json({ data: data ?? null });
   } catch (error: any) {
     console.error('Sync GET error:', error);
     return NextResponse.json(
@@ -55,7 +38,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// POST: Save user's data to Supabase
+// POST: Save user's data to MongoDB
 export async function POST(request: NextRequest) {
   try {
     const decoded = await authenticateRequest(request);
@@ -72,18 +55,24 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const supabaseAdmin = getSupabaseAdmin();
-    const { error } = await supabaseAdmin.from('user_results').upsert({
-      firebase_uid: decoded.uid,
-      semesters_data: body.semesters_data,
-      selected_semester_key: body.selected_semester_key ?? null,
-      updated_at: new Date().toISOString(),
-    });
+    const collection = await getUserResultsCollection();
+    const now = new Date();
 
-    if (error) {
-      console.error('Supabase POST error:', error);
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
+    await collection.updateOne(
+      { firebase_uid: decoded.uid },
+      {
+        $set: {
+          firebase_uid: decoded.uid,
+          semesters_data: body.semesters_data,
+          selected_semester_key: body.selected_semester_key ?? null,
+          updated_at: now,
+        },
+        $setOnInsert: {
+          created_at: now,
+        },
+      },
+      { upsert: true }
+    );
 
     return NextResponse.json({ success: true });
   } catch (error: any) {
