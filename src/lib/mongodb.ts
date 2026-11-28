@@ -19,18 +19,19 @@ function getMongoClientPromise(): Promise<MongoClient> {
     throw new Error('MONGODB_URI is not configured. Add it to .env.local.');
   }
 
-  if (process.env.NODE_ENV === 'development') {
-    if (!globalForMongo._mongoClientPromise) {
-      const client = new MongoClient(uri);
-      globalForMongo._mongoClientPromise = client.connect();
-    }
-    return globalForMongo._mongoClientPromise;
+  if (!globalForMongo._mongoClientPromise) {
+    const client = new MongoClient(uri, {
+      maxPoolSize: 10,
+      serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 10000,
+    });
+    globalForMongo._mongoClientPromise = client.connect().catch((err) => {
+      // Clear cached promise on failure so subsequent requests can retry
+      globalForMongo._mongoClientPromise = undefined;
+      throw err;
+    });
   }
 
-  if (!globalForMongo._mongoClientPromise) {
-    const client = new MongoClient(uri);
-    globalForMongo._mongoClientPromise = client.connect();
-  }
   return globalForMongo._mongoClientPromise;
 }
 
